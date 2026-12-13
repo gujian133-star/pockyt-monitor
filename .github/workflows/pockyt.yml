@@ -1,0 +1,76 @@
+name: Pockyt WeChat
+on:
+  schedule:
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pockyt-watch
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: stock.txt
+          key: pockyt-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pockyt-v1-
+      - run: npm install --no-save --ignore-scripts playwright-core@1.56.1
+      - id: monitor
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: |
+          node <<'JS'
+          const { chromium } = require('playwright-core')
+          const fs = require('node:fs')
+          const url = 'https://shop.pockyt.io/goodsDetail/ADz5nFP/ChatGPT/all'
+          async function check() {
+            const b = await chromium.launch({channel:'chrome'})
+            try {
+              const p = await b.newPage({locale:'en-US'})
+              await p.goto(url, {waitUntil:'domcontentloaded',timeout:45000})
+              await p.getByText('ChatGPT Gift Card',{exact:true}).first().waitFor({state:'attached'})
+              const btn = p.locator('button.el-button.btn:visible').filter({hasText:/out of stock|sold out|buy|purchase|checkout|pay|order|缺货|售罄|购买|支付/i})
+              await btn.first().waitFor()
+              async function read() {
+                const label = (await btn.innerText({timeout:5000})).trim()
+                console.log('Button:', label)
+                if (/out of stock|sold out|缺货|售罄/i.test(label)) return 'out'
+                if (await btn.isEnabled() && /buy|purchase|checkout|pay|order|购买|支付/i.test(label)) return 'available'
+                throw Error('Unknown purchase state')
+              }
+              await p.waitForTimeout(2500)
+              const state = await read()
+              await p.waitForTimeout(1500)
+              if (state !== await read()) throw Error('State changed during check')
+              return state
+            } finally { await b.close() }
+          }
+          async function main() {
+            const token = process.env.PUSHPLUS_TOKEN
+            if (!token) throw Error('Missing PUSHPLUS_TOKEN')
+            const old = fs.existsSync('stock.txt') ? fs.readFileSync('stock.txt','utf8').trim() : ''
+            const state = await check()
+            if ((state === 'available' && old !== state) || process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
+              const title = state === 'available' ? 'Pockyt ChatGPT 礼品卡可能有货' : 'Pockyt 监控测试 · 当前缺货'
+              const response = await fetch('https://www.pushplus.plus/send', {
+                method:'POST',headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({token,title,content:title+'<br><a href="'+url+'">打开商品页确认</a>',template:'html',channel:'wechat'}),
+                signal:AbortSignal.timeout(15000)
+              })
+              if (!response.ok || Number((await response.json()).code)!==200) throw Error('PushPlus rejected request')
+            }
+            if (old !== state) {
+              fs.writeFileSync('stock.txt',state)
+              fs.appendFileSync(process.env.GITHUB_OUTPUT,'changed=yes\n')
+            }
+          }
+          main().catch(e=>{ console.error(e.message); process.exitCode=1 })
+          JS
+      - uses: actions/cache/save@v4
+        if: steps.monitor.outputs.changed == 'yes'
+        with:
+          path: stock.txt
+          key: pockyt-v1-${{ github.run_id }}-${{ github.run_attempt }}
