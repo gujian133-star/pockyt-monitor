@@ -3,6 +3,12 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+    inputs:
+      send_test:
+        description: 'Send a WeChat test even if no new stock'
+        type: boolean
+        required: false
+        default: false
 permissions: {}
 concurrency:
   group: pockyt-watch
@@ -92,7 +98,7 @@ jobs:
           }).catch(e=>{console.error(e.message);process.exitCode=1})
           JS
       - name: Restock alert
-        if: steps.monitor.outputs.state == 'available' || (success() && github.event_name == 'workflow_dispatch')
+        if: steps.monitor.outputs.state == 'available' || (success() && github.event_name == 'workflow_dispatch' && inputs.send_test == true)
         env:
           DETAIL: ${{ steps.monitor.outputs.detail }}
           SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
