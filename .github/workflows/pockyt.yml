@@ -1,7 +1,7 @@
 name: Pockyt WeChat
 on:
   schedule:
-    - cron: '2-59/5 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -19,7 +19,7 @@ jobs:
             const key = process.env.SENDKEY?.trim()
             if (!key || !/^SCT[a-zA-Z0-9_-]+$/.test(key)) throw Error('Check SERVERCHAN_SENDKEY (SCT)')
             const title = process.argv[2] === 'test' ? '微信通道测试成功（不代表有货）' : 'ChatGPT 礼品卡可能已补货'
-            const desp = '[打开 Pockyt 商品页](https://shop.pockyt.io/goodsDetail/ADz5nFP/ChatGPT/all)'
+            const desp = (process.env.DETAIL || '')+'\n\n[打开 Pockyt 商品页](https://shop.pockyt.io/#/pages/detail/index?brand=ChatGPT)'
             const r = await fetch('https://sctapi.ftqq.com/'+key+'.send',{
               method:'POST', body:new URLSearchParams({title,desp}),signal:AbortSignal.timeout(20000)
             })
@@ -29,19 +29,12 @@ jobs:
           }
           send().catch(e=>{console.error(/^(Check SERVERCHAN|ServerChan HTTP)/.test(e.message)?e.message:'ServerChan connection or response error');process.exitCode=1})
           JS
-      - name: WeChat test
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
-        run: node notify.cjs test
       - uses: actions/cache/restore@v4
-        if: success() || failure()
         with:
           path: stock.txt
-          key: pockyt-v2-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: pockyt-v2-
+          key: pockyt-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pockyt-v3-
       - id: install
-        if: success() || failure()
         run: npm install --no-save --ignore-scripts playwright-core@1.56.1
       - name: Check Pockyt stock
         id: monitor
@@ -50,45 +43,62 @@ jobs:
           node <<'JS'
           const { chromium } = require('playwright-core')
           const fs = require('node:fs')
-          const url = 'https://shop.pockyt.io/goodsDetail/ADz5nFP/ChatGPT/all'
-          async function check() {
-            const b = await chromium.launch({channel:'chrome'})
-            try {
-              const p = await b.newPage({locale:'en-US'})
-              await p.goto(url, {waitUntil:'domcontentloaded',timeout:45000})
-              await p.getByText('ChatGPT Gift Card',{exact:true}).first().waitFor({state:'attached'})
-              const btn = p.locator('button.el-button.btn:visible').filter({hasText:/out of stock|sold out|buy|purchase|checkout|pay|order|缺货|售罄|购买|支付/i})
-              await btn.first().waitFor()
-              async function read() {
-                const label = (await btn.innerText({timeout:5000})).trim()
-                console.log('Button:', label)
-                if (/out of stock|sold out|缺货|售罄/i.test(label)) return 'out'
-                if (await btn.isEnabled() && /buy|purchase|checkout|pay|order|购买|支付/i.test(label)) return 'available'
-                throw Error('Unknown purchase state')
+          const url='https://shop.pockyt.io/#/pages/detail/index?brand=ChatGPT'
+          async function check(){
+            const b=await chromium.launch({channel:'chrome'})
+            try{
+              const p=await b.newPage({locale:'en-US',viewport:{width:1440,height:960}})
+              await p.goto(url,{waitUntil:'domcontentloaded',timeout:45000})
+              await p.getByText('ChatGPT Gift Card',{exact:true}).first().waitFor()
+              const tiles=p.locator('.dtw__ptile:visible')
+              await tiles.first().waitFor()
+              await p.waitForTimeout(2000)
+              const read=()=>tiles.evaluateAll(xs=>xs.map(x=>({
+                price:x.querySelector('.dtw__ptile-price')?.innerText.trim(),
+                out:x.classList.contains('dtw__ptile--out')||/out of stock|sold out/i.test(x.innerText)
+              })))
+              const rows=await read(), list=[]
+              console.log(rows)
+              for(const row of rows){
+                const m=/^USD\s*(\d+)(?:\s*[-–~]\s*(\d+))?$/.exec(row.price)
+                if(!m)throw Error('Unexpected price format')
+                if(row.out)continue
+                if(m[2]){
+                  const input=p.locator('.dtw__amt-box input:visible')
+                  await input.fill(m[1],{timeout:5000})
+                  await p.waitForTimeout(1800)
+                  const total=await p.locator('.dtw__checkout-pay:visible').innerText()
+                  const button=p.locator('.dtw__buy:visible')
+                  if(!/^USD\s*[1-9]/.test(total)||!/^Pay$/i.test((await button.innerText()).trim())||
+                    /disabled|--off/.test(await button.getAttribute('class')))throw Error('Cannot verify amount')
+                  list.push('自定义 USD '+m[1]+'-'+m[2])
+                }else list.push('USD '+m[1])
               }
-              await p.waitForTimeout(2500)
-              const state = await read()
-              await p.waitForTimeout(1500)
-              if (state !== await read()) throw Error('State changed during check')
-              return state
-            } finally { await b.close() }
+              await p.waitForTimeout(1200)
+              if(!rows.length||JSON.stringify(rows)!==JSON.stringify(await read()))throw Error('Unstable stock')
+              return list.sort()
+            }finally{await b.close()}
           }
-          check().then(state=>{
-            const old = fs.existsSync('stock.txt') ? fs.readFileSync('stock.txt','utf8').trim() : ''
-            console.log('Stock:',state)
-            if (old !== state) {
-              fs.writeFileSync('stock.txt',state)
-              fs.appendFileSync(process.env.GITHUB_OUTPUT,'changed=yes\nstate='+state+'\n')
+          check().then(list=>{
+            const old=fs.existsSync('stock.txt')?JSON.parse(fs.readFileSync('stock.txt','utf8')):[]
+            const added=list.filter(x=>!old.includes(x))
+            const detail=list.length?'页面可选：'+list.join('、')+'，以实际结账为准':'页面暂无可选面额'
+            console.log(detail)
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,'detail='+detail+'\n')
+            if(JSON.stringify(old)!==JSON.stringify(list)){
+              fs.writeFileSync('stock.txt',JSON.stringify(list))
+              fs.appendFileSync(process.env.GITHUB_OUTPUT,'changed=yes\nstate='+(added.length?'available':'out')+'\n')
             }
           }).catch(e=>{console.error(e.message);process.exitCode=1})
           JS
       - name: Restock alert
-        if: steps.monitor.outputs.state == 'available'
+        if: steps.monitor.outputs.state == 'available' || (success() && github.event_name == 'workflow_dispatch')
         env:
+          DETAIL: ${{ steps.monitor.outputs.detail }}
           SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
-        run: node notify.cjs stock
+        run: node notify.cjs ${{ steps.monitor.outputs.state == 'available' && 'stock' || 'test' }}
       - uses: actions/cache/save@v4
         if: steps.monitor.outputs.changed == 'yes'
         with:
           path: stock.txt
-          key: pockyt-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          key: pockyt-v3-${{ github.run_id }}-${{ github.run_attempt }}
